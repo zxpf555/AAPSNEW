@@ -3,6 +3,11 @@ package app.aaps.plugins.automation
 import android.Manifest
 import android.content.Context
 import androidx.annotation.VisibleForTesting
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import app.aaps.core.data.format.NumberFormat
 import app.aaps.core.data.model.GlucoseUnit
 import app.aaps.core.data.pump.defs.PumpType
@@ -32,6 +37,7 @@ import app.aaps.core.keys.LongComposedKey
 import app.aaps.core.keys.StringKey
 import app.aaps.core.keys.StringNonKey
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.ui.compose.ComposablePluginContent
 import app.aaps.core.utils.DeferredForegroundStart
 import app.aaps.plugins.automation.actions.Action
@@ -84,8 +90,8 @@ import app.aaps.plugins.automation.triggers.TriggerTime
 import app.aaps.plugins.automation.triggers.TriggerTimeRange
 import app.aaps.plugins.automation.triggers.TriggerWifiSsid
 import dagger.android.HasAndroidInjector
-import io.reactivex.rxjava3.disposables.CompositeDisposable
-import io.reactivex.rxjava3.kotlin.plusAssign
+import app.aaps.core.interfaces.rx.collectResilient
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -158,15 +164,13 @@ class AutomationRuntime @Inject constructor(
         AutomationComposeContent(
             plugin = this,
             rxBus = rxBus,
-            aapsSchedulers = aapsSchedulers,
-            fabricPrivacy = fabricPrivacy,
+            aapsLogger = aapsLogger,
             injector = injector,
             uel = uel,
             profileRepository = profileRepository,
             sceneApi = sceneApi
         )
 
-    private var disposable: CompositeDisposable = CompositeDisposable()
     private var scope: CoroutineScope? = null
     private val deferredStart = DeferredForegroundStart()
 
@@ -178,7 +182,9 @@ class AutomationRuntime @Inject constructor(
     @Volatile private var locationServiceRunning = false
 
     private val automationEvents = ArrayList<AutomationEventObject>()
-    var executionLog: MutableList<String> = ArrayList()
+    // AnnotatedString, not HTML in a String: the only entry that carries formatting is built below, and
+    // the screen renders this list directly. Nothing here ever leaves the app.
+    var executionLog: MutableList<AnnotatedString> = ArrayList()
 
     /** BT connect/disconnect events accumulated between processActions() runs (master only). The
      *  single external reader is TriggerBTDevice, via [recentBtConnects]. */
@@ -252,20 +258,20 @@ class AutomationRuntime @Inject constructor(
 
     /**
      * Location permission is required only on a master device that has at least one enabled event
-     * using a [TriggerLocation]. Queried by [ActivePlugin.collectMissingPermissions] on every
+     * using a [TriggerLocation]. Queried by [app.aaps.core.interfaces.plugin.PluginPermissions.collectMissingPermissions] on every
      * collection pass, so the permission appears/disappears as the event set changes.
      */
     override fun requiredPermissions(): List<PermissionGroup> =
         if (config.APS && usesLocationTrigger()) listOf(
             PermissionGroup(
                 permissions = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
-                rationaleTitle = R.string.permission_location_title,
-                rationaleDescription = R.string.permission_location_description,
+                rationaleTitle = TextRef.AndroidRes(R.string.permission_location_title),
+                rationaleDescription = TextRef.AndroidRes(R.string.permission_location_description),
             ),
             PermissionGroup(
                 permissions = listOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
-                rationaleTitle = R.string.permission_location_title,
-                rationaleDescription = R.string.permission_background_location_description,
+                rationaleTitle = TextRef.AndroidRes(R.string.permission_location_title),
+                rationaleDescription = TextRef.AndroidRes(R.string.permission_background_location_description),
             ),
         ) else emptyList()
 
@@ -354,28 +360,29 @@ class AutomationRuntime @Inject constructor(
             updateLocationService()
         }.launchIn(newScope)
 
-        disposable += rxBus
-            .toObservable(EventLocationChange::class.java)
-            .observeOn(aapsSchedulers.io)
-            .subscribe({
-                           aapsLogger.debug(LTag.AUTOMATION, "Grabbed location: ${it.location.latitude} ${it.location.longitude} Provider: ${it.location.provider}")
-                           scope?.launch { processActions() }
-                       }, fabricPrivacy::logException)
-        disposable += rxBus
-            .toObservable(EventBTChange::class.java)
-            .observeOn(aapsSchedulers.io)
-            .subscribe({
-                           aapsLogger.debug(LTag.AUTOMATION, "Grabbed new BT event: $it")
-                           btConnects.add(it)
-                           scope?.launch { processActions() }
-                       }, fabricPrivacy::logException)
+        // processActions() stays launched rather than called inline. A Flow collector is sequential, so
+        // calling it directly would serialize rule processing, which the Rx version did not do - it
+        // fired scope.launch and returned. That may well be an improvement, but changing when
+        // automation rules can run concurrently is not something to do as a side effect of swapping
+        // the subscription mechanism.
+        rxBus.toFlow(EventLocationChange::class)
+            .collectResilient(newScope, aapsLogger, LTag.AUTOMATION, start = CoroutineStart.UNDISPATCHED) {
+                aapsLogger.debug(LTag.AUTOMATION, "Grabbed location: ${it.location.latitude} ${it.location.longitude} Provider: ${it.location.provider}")
+                scope?.launch { processActions() }
+            }
+        rxBus.toFlow(EventBTChange::class)
+            .collectResilient(newScope, aapsLogger, LTag.AUTOMATION, start = CoroutineStart.UNDISPATCHED) {
+                aapsLogger.debug(LTag.AUTOMATION, "Grabbed new BT event: $it")
+                btConnects.add(it)
+                scope?.launch { processActions() }
+            }
     }
 
     /** Tear down the runtime. Not called in production (always-on singleton); used by tests. */
     fun stop() {
         scope?.cancel()
         scope = null
-        disposable.clear()
+
         deferredStart.cancel()
         if (locationServiceRunning) {
             locationServiceHelper.stopService(context)
@@ -494,7 +501,7 @@ class AutomationRuntime @Inject constructor(
         val runningMode = loop.runningMode()
         if (runningMode.pausesLoopExecution() || !runningMode.isLoopRunning()) {
             aapsLogger.debug(LTag.AUTOMATION, "Loop suspended")
-            executionLog.add(rh.gs(app.aaps.core.ui.R.string.loopsuspended))
+            executionLog.add(AnnotatedString(rh.gs(app.aaps.core.interfaces.R.string.loopsuspended)))
             rxBus.send(EventAutomationUpdateGui())
             commonEventsEnabled = false
         }
@@ -503,7 +510,7 @@ class AutomationRuntime @Inject constructor(
          */
         if (!(loop as PluginBase).isEnabled()) {
             aapsLogger.debug(LTag.AUTOMATION, "Loop not enabled")
-            executionLog.add(rh.gs(app.aaps.core.ui.R.string.disconnected))
+            executionLog.add(AnnotatedString(rh.gs(app.aaps.core.ui.R.string.disconnected)))
             rxBus.send(EventAutomationUpdateGui())
             commonEventsEnabled = false
         }
@@ -513,7 +520,7 @@ class AutomationRuntime @Inject constructor(
         val enabled = constraintChecker.isAutomationEnabled()
         if (!enabled.value()) {
             val reason = enabled.getMostLimitedReasons()
-            if (executionLog.lastOrNull() != reason) executionLog.add(reason)
+            if (executionLog.lastOrNull()?.text != reason) executionLog.add(AnnotatedString(reason))
             rxBus.send(EventAutomationUpdateGui())
             commonEventsEnabled = false
         }
@@ -549,21 +556,22 @@ class AutomationRuntime @Inject constructor(
                 action.title = event.title
                 if (action.isValid()) {
                     val result = action.doAction()
-                    val sb = StringBuilder()
-                        .append(dateUtil.timeString(dateUtil.now()))
-                        .append(" ")
-                        .append(if (result.success) "☺" else "▼")
-                        .append(" <b>")
-                        .append(event.title)
-                        .append(":</b> ")
-                        .append(action.shortDescription())
-                        .append(": ")
-                        .append(result.comment)
-                    executionLog.add(sb.toString())
-                    aapsLogger.debug(LTag.AUTOMATION, "Executed: $sb")
+                    val entry = buildAnnotatedString {
+                        append(dateUtil.timeString(dateUtil.now()))
+                        append(" ")
+                        append(if (result.success) "☺" else "▼")
+                        append(" ")
+                        withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append("${event.title}:") }
+                        append(" ")
+                        append(action.shortDescription())
+                        append(": ")
+                        append(result.comment)
+                    }
+                    executionLog.add(entry)
+                    aapsLogger.debug(LTag.AUTOMATION, "Executed: ${entry.text}")
                     rxBus.send(EventAutomationUpdateGui())
                 } else {
-                    executionLog.add("Invalid action: ${action.shortDescription()}")
+                    executionLog.add(AnnotatedString("Invalid action: ${action.shortDescription()}"))
                     aapsLogger.debug(LTag.AUTOMATION, "Invalid action: ${action.shortDescription()}")
                     rxBus.send(EventAutomationUpdateGui())
                 }

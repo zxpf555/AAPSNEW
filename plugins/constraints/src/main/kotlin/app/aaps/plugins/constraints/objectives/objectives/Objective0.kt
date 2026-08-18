@@ -31,7 +31,7 @@ class Objective0 @Inject constructor(
     private val passwordCheck: PasswordCheck,
 ) : Objective(preferences, rh, dateUtil, "config", R.string.objectives_0_objective, R.string.objectives_0_gate) {
 
-    val tidepoolPlugin get() = activePlugin.getSpecificPluginsListByInterface(Tidepool::class.java).firstOrNull() as Tidepool?
+    val tidepoolPlugin get() = activePlugin.getSpecificPluginsListByInterface(Tidepool::class).firstOrNull() as Tidepool?
 
     init {
         tasks.add(object : Task(this, R.string.objectives_bgavailableinns) {
@@ -85,7 +85,7 @@ class Objective0 @Inject constructor(
                     showMessage(rh.gs(app.aaps.core.ui.R.string.master_password_not_set))
                 } else {
                     passwordCheck.queryPassword(
-                        context, app.aaps.core.keys.R.string.master_password, StringKey.ProtectionMasterPassword,
+                        context, StringKey.ProtectionMasterPassword.title, StringKey.ProtectionMasterPassword,
                         ok = {
                             task.answered = true
                             callback.run()

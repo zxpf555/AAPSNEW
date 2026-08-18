@@ -4,8 +4,10 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.data.model.GlucoseUnit
 import app.aaps.core.data.model.TrendArrow
 import app.aaps.core.data.plugin.PluginType
@@ -17,6 +19,7 @@ import app.aaps.core.interfaces.insulin.ConcentrationHelper
 import app.aaps.core.interfaces.iob.GlucoseStatusProvider
 import app.aaps.core.interfaces.iob.IobCobCalculator
 import app.aaps.core.interfaces.logging.AAPSLogger
+import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.notifications.NotificationHolder
 import app.aaps.core.interfaces.nsclient.ProcessedDeviceStatusData
 import app.aaps.core.interfaces.plugin.ActivePlugin
@@ -25,7 +28,6 @@ import app.aaps.core.interfaces.plugin.PluginDescription
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.profile.ProfileUtil
 import app.aaps.core.interfaces.resources.ResourceHelper
-import app.aaps.core.interfaces.rx.AapsSchedulers
 import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.EventAutosensCalculationFinished
 import app.aaps.core.interfaces.rx.events.EventInitializationChanged
@@ -36,16 +38,22 @@ import app.aaps.core.interfaces.utils.DecimalFormatter
 import app.aaps.core.interfaces.utils.TrendCalculator
 import app.aaps.core.interfaces.utils.fabric.FabricPrivacy
 import app.aaps.core.objects.extensions.apsAdjustedTargetMgdl
-import app.aaps.core.objects.extensions.generateCOBString
+import app.aaps.core.ui.extensions.generateCOBString
 import app.aaps.core.objects.extensions.round
-import app.aaps.core.objects.extensions.toStringShort
+import app.aaps.core.ui.extensions.toStringShort
 import app.aaps.core.utils.DeferredForegroundStart
 import app.aaps.plugins.main.R
-import io.reactivex.rxjava3.core.Observable
-import io.reactivex.rxjava3.disposables.CompositeDisposable
-import io.reactivex.rxjava3.kotlin.plusAssign
+import app.aaps.core.interfaces.rx.collectResilient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.runBlocking
-import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -53,8 +61,7 @@ import javax.inject.Singleton
 @Singleton
 class PersistentNotificationPlugin @Inject constructor(
     aapsLogger: AAPSLogger,
-    rh: ResourceHelper,
-    private val aapsSchedulers: AapsSchedulers,
+    override val rh: ResourceHelper,
     private val profileFunction: ProfileFunction,
     private val profileUtil: ProfileUtil,
     private val fabricPrivacy: FabricPrivacy,
@@ -78,11 +85,11 @@ class PersistentNotificationPlugin @Inject constructor(
 ) : PluginBase(
     PluginDescription()
         .mainType(PluginType.GENERAL)
-        .pluginName(R.string.ongoingnotificaction)
+        .pluginName(TextRef.AndroidRes(R.string.ongoingnotificaction))
         .enableByDefault(true)
         .alwaysEnabled(true)
         .showInList { false }
-        .description(R.string.description_persistent_notification),
+        .description(TextRef.AndroidRes(R.string.description_persistent_notification)),
     aapsLogger, rh
 ) {
 
@@ -95,39 +102,40 @@ class PersistentNotificationPlugin @Inject constructor(
     private val EXTRA_VOICE_REPLY = "extra_voice_reply"
     // End Android auto
 
-    private val disposable = CompositeDisposable()
+    private var scope: CoroutineScope? = null
     private val deferredStart = DeferredForegroundStart()
     private var lastAutoNotificationContent: String = ""
 
+    @OptIn(FlowPreview::class)
     override suspend fun onStart() {
         super.onStart()
         notificationHolder.createNotificationChannel()
-        disposable += rxBus
-            .toObservable(EventRefreshOverview::class.java)
-            .observeOn(aapsSchedulers.io)
-            .subscribe({ triggerNotificationUpdate() }, fabricPrivacy::logException)
-        disposable += rxBus
-            .toObservable(EventInitializationChanged::class.java)
-            .observeOn(aapsSchedulers.io)
-            .subscribe({ triggerNotificationUpdate() }, fabricPrivacy::logException)
-        disposable += rxBus
-            .toObservable(EventAutosensCalculationFinished::class.java)
-            .observeOn(aapsSchedulers.io)
-            .subscribe({ triggerNotificationUpdate() }, fabricPrivacy::logException)
+        val newScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        scope = newScope
+        rxBus.toFlow(EventRefreshOverview::class)
+            .collectResilient(newScope, aapsLogger, LTag.CORE, start = CoroutineStart.UNDISPATCHED) { triggerNotificationUpdate() }
+        rxBus.toFlow(EventInitializationChanged::class)
+            .collectResilient(newScope, aapsLogger, LTag.CORE, start = CoroutineStart.UNDISPATCHED) { triggerNotificationUpdate() }
+        rxBus.toFlow(EventAutosensCalculationFinished::class)
+            .collectResilient(newScope, aapsLogger, LTag.CORE, start = CoroutineStart.UNDISPATCHED) { triggerNotificationUpdate() }
         /// Android Auto - debounced to prevent rapid pop-ups
-        disposable += Observable.merge(
-            rxBus.toObservable(EventRefreshOverview::class.java).map { },
-            rxBus.toObservable(EventInitializationChanged::class.java).map { },
-            rxBus.toObservable(EventAutosensCalculationFinished::class.java).map { }
+        // Flow's debounce means the same thing as Rx's: emit once the source has been quiet for the
+        // period. UNDISPATCHED is not claimed here - merge subscribes to its sources in child
+        // coroutines that are dispatched, so the window survives it. Harmless for this one: the worst
+        // case is a notification refresh that a later event triggers anyway.
+        merge(
+            rxBus.toFlow(EventRefreshOverview::class).map { },
+            rxBus.toFlow(EventInitializationChanged::class).map { },
+            rxBus.toFlow(EventAutosensCalculationFinished::class).map { }
         )
-            .debounce(10, TimeUnit.SECONDS)
-            .observeOn(aapsSchedulers.io)
-            .subscribe({ triggerNotificationUpdate(includeAuto = true) }, fabricPrivacy::logException)
+            .debounce(10_000L)
+            .collectResilient(newScope, aapsLogger, LTag.CORE) { triggerNotificationUpdate(includeAuto = true) }
         /// End Android Auto
     }
 
     override suspend fun onStop() {
-        disposable.clear()
+        scope?.cancel()
+        scope = null
         deferredStart.cancel()
         dummyServiceHelper.stopService(context)
         super.onStop()
@@ -172,10 +180,7 @@ class PersistentNotificationPlugin @Inject constructor(
             val basalIob = iobCobCalculator.calculateIobFromTempBasalsIncludingConvertedExtended().round()
             val cobInfo = iobCobCalculator.getCobInfo("PersistentNotificationPlugin")
             line2 =
-                rh.gs(app.aaps.core.ui.R.string.treatments_iob_label_string) + " " + rh.gs(R.string.notification_iob_short, bolusIob.iob + basalIob.basaliob) + " • " + rh.gs(
-                    app.aaps.core.ui.R
-                        .string.cob
-                ) + ": " + cobInfo.generateCOBString(decimalFormatter)
+                rh.gs(app.aaps.core.ui.R.string.treatments_iob_label_string) + " " + rh.gs(R.string.notification_iob_short, bolusIob.iob + basalIob.basaliob) + " • " + rh.gs(app.aaps.core.ui.R.string.cob) + ": " + cobInfo.generateCOBString(decimalFormatter)
             line3 = profileName
             /// For Android Auto
             val msgReadIntent = Intent()
@@ -247,12 +252,12 @@ class PersistentNotificationPlugin @Inject constructor(
         if (includeAuto && unreadConversationBuilder != null) {
             builder.extend(
                 NotificationCompat.CarExtender()
-                    .setLargeIcon(rh.decodeResource(iconsProvider.getIcon()))
+                    .setLargeIcon(BitmapFactory.decodeResource(context.resources, iconsProvider.getIcon()))
                     .setUnreadConversation(unreadConversationBuilder.build())
             )
         }
         /// End Android Auto
-        builder.setContentIntent(notificationHolder.openAppIntent(context))
+        builder.setContentIntent(notificationHolder.openAppIntent())
         val mNotificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notification = builder.build()
         mNotificationManager.notify(notificationHolder.notificationID, notification)

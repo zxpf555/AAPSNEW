@@ -1,5 +1,6 @@
 package app.aaps.plugins.sensitivity
 
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.data.model.PS
 import app.aaps.core.data.model.TE
 import app.aaps.core.data.plugin.PluginType
@@ -29,17 +30,17 @@ import kotlin.math.roundToInt
 @Singleton
 class SensitivityOref1Plugin @Inject constructor(
     aapsLogger: AAPSLogger,
-    rh: ResourceHelper,
+    override val rh: ResourceHelper,
     preferences: Preferences,
     private val dateUtil: DateUtil
 ) : AbstractSensitivityPlugin(
     PluginDescription()
         .mainType(PluginType.SENSITIVITY)
         .icon(IcAs)
-        .pluginName(R.string.sensitivity_oref1)
-        .shortName(R.string.sensitivity_plugin_shortname)
+        .pluginName(TextRef.AndroidRes(R.string.sensitivity_oref1))
+        .shortName(TextRef.AndroidRes(R.string.sensitivity_plugin_shortname))
         .enableByDefault(true)
-        .description(R.string.description_sensitivity_oref1)
+        .description(TextRef.AndroidRes(R.string.description_sensitivity_oref1))
         .setDefault(),
     aapsLogger, rh, preferences
 ), PluginConstraints {

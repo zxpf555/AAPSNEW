@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.data.configuration.Constants
 import app.aaps.core.data.model.BS
 import app.aaps.core.data.model.DS
@@ -76,6 +77,7 @@ import app.aaps.core.objects.extensions.convertedToAbsolute
 import app.aaps.core.objects.extensions.convertedToPercent
 import app.aaps.core.objects.extensions.json
 import app.aaps.core.objects.extensions.plannedRemainingMinutes
+import app.aaps.core.objects.extensions.with
 import app.aaps.core.ui.compose.icons.IcLoopClosed
 import app.aaps.core.ui.compose.preference.PreferenceSubScreenDef
 import app.aaps.plugins.aps.R
@@ -92,6 +94,9 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import org.json.JSONObject
 import javax.inject.Inject
 import javax.inject.Provider
@@ -106,7 +111,7 @@ class LoopPlugin @Inject constructor(
     private val preferences: Preferences,
     private val config: Config,
     private val constraintChecker: ConstraintsChecker,
-    rh: ResourceHelper,
+    override val rh: ResourceHelper,
     private val profileFunction: ProfileFunction,
     private val context: Context,
     private val commandQueue: CommandQueue,
@@ -140,10 +145,10 @@ class LoopPlugin @Inject constructor(
             )
         }
         .icon(IcLoopClosed)
-        .pluginName(app.aaps.core.ui.R.string.loop)
-        .shortName(R.string.loop_shortname)
+        .pluginName(TextRef.AndroidRes(app.aaps.core.ui.R.string.loop))
+        .shortName(TextRef.AndroidRes(R.string.loop_shortname))
         .alwaysEnabled(config.APS)
-        .description(R.string.description_loop),
+        .description(TextRef.AndroidRes(R.string.description_loop)),
     aapsLogger, rh
 ), Loop, PluginConstraints {
 
@@ -170,7 +175,7 @@ class LoopPlugin @Inject constructor(
         super.onStart()
         handler = Handler(HandlerThread(this::class.simpleName + "Handler").also { it.start() }.looper)
         // TempTarget changes
-        persistenceLayer.observeChanges(TT::class.java)
+        persistenceLayer.observeChanges(TT::class)
             // Skip db change of ending previous TT
             .debounce(10_000L)
             // try/catch keeps this app-lifetime subscription alive: an uncaught throw in onEach would
@@ -189,7 +194,7 @@ class LoopPlugin @Inject constructor(
         // exactly when isSuspended() may have flipped. runningModePreCheck() is idempotent (writes only when
         // isSuspended() and the RM mode disagree, APS-gated) and emits only EventRefreshOverview — never
         // EventPumpStatusChanged — so there is no feedback loop. The debounce collapses connection chatter.
-        rxBus.toFlow(EventPumpStatusChanged::class.java)
+        rxBus.toFlow(EventPumpStatusChanged::class)
             .debounce(1000L)
             .onEach {
                 try {
@@ -359,7 +364,7 @@ class LoopPlugin @Inject constructor(
                 suspendLoop(
                     mode = RM.Mode.SUSPENDED_BY_PUMP,
                     autoForced = true,
-                    reasons = rh.gs(app.aaps.core.ui.R.string.pumpsuspended),
+                    reasons = rh.gs(app.aaps.core.interfaces.R.string.pumpsuspended),
                     durationInMinutes = Int.MAX_VALUE,
                     action = Action.SUSPEND,
                     source = Sources.Loop
@@ -556,8 +561,8 @@ class LoopPlugin @Inject constructor(
                 scheduleBuildAndStoreDeviceStatus("APS result")
 
                 if (runningMode().pausesLoopExecution()) {
-                    aapsLogger.debug(LTag.APS, rh.gs(app.aaps.core.ui.R.string.loopsuspended))
-                    rxBus.send(EventLoopSetLastRunGui(rh.gs(app.aaps.core.ui.R.string.loopsuspended)))
+                    aapsLogger.debug(LTag.APS, rh.gs(app.aaps.core.interfaces.R.string.loopsuspended))
+                    rxBus.send(EventLoopSetLastRunGui(rh.gs(app.aaps.core.interfaces.R.string.loopsuspended)))
                     return@withContext
                 }
                 // Store reasons
@@ -711,14 +716,14 @@ class LoopPlugin @Inject constructor(
 
     private fun presentSuggestion(builder: NotificationCompat.Builder, contentText: String) {
         // Creates an explicit intent for an Activity in your app
-        val resultIntent = Intent(context, uiInteraction.mainActivity)
+        val resultIntent = Intent(context, uiInteraction.mainActivity.java)
 
         // The stack builder object will contain an artificial back stack for the
         // started Activity.
         // This ensures that navigating backward from the Activity leads out of
         // your application to the Home screen.
         val stackBuilder = TaskStackBuilder.create(context)
-        stackBuilder.addParentStack(uiInteraction.mainActivity)
+        stackBuilder.addParentStack(uiInteraction.mainActivity.java)
         // Adds the Intent that starts the Activity to the top of the stack
         stackBuilder.addNextIntent(resultIntent)
         val resultPendingIntent = stackBuilder.getPendingIntent(0, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -786,8 +791,8 @@ class LoopPlugin @Inject constructor(
             return pumpEnactResultProvider.get().comment(R.string.pump_not_initialized).enacted(false).success(false)
         }
         if (pump.isSuspended()) {
-            aapsLogger.debug(LTag.APS, "applyAPSRequest: " + rh.gs(app.aaps.core.ui.R.string.pumpsuspended))
-            return pumpEnactResultProvider.get().comment(app.aaps.core.ui.R.string.pumpsuspended).enacted(false).success(false)
+            aapsLogger.debug(LTag.APS, "applyAPSRequest: " + rh.gs(app.aaps.core.interfaces.R.string.pumpsuspended))
+            return pumpEnactResultProvider.get().comment(app.aaps.core.interfaces.R.string.pumpsuspended).enacted(false).success(false)
         }
         aapsLogger.debug(LTag.APS, "applyAPSRequest: $request")
         val now = System.currentTimeMillis()
@@ -870,8 +875,8 @@ class LoopPlugin @Inject constructor(
             return pumpEnactResultProvider.get().comment(R.string.pump_not_initialized).enacted(false).success(false)
         }
         if (runningMode().pausesLoopExecution()) {
-            aapsLogger.debug(LTag.APS, "applySMBRequest: " + rh.gs(app.aaps.core.ui.R.string.pumpsuspended))
-            return pumpEnactResultProvider.get().comment(app.aaps.core.ui.R.string.pumpsuspended).enacted(false).success(false)
+            aapsLogger.debug(LTag.APS, "applySMBRequest: " + rh.gs(app.aaps.core.interfaces.R.string.pumpsuspended))
+            return pumpEnactResultProvider.get().comment(app.aaps.core.interfaces.R.string.pumpsuspended).enacted(false).success(false)
         }
         aapsLogger.debug(LTag.APS, "applySMBRequest: $request")
 
@@ -946,36 +951,42 @@ class LoopPlugin @Inject constructor(
         aapsLogger.debug(LTag.NSCLIENT, "Building DeviceStatus for $reason")
         val profile = profileFunction.getProfile() ?: return
 
-        var apsResult: JSONObject? = null
+        var apsResult: JsonObject? = null
         var iob: JSONObject? = null
-        var enacted: JSONObject? = null
+        var enacted: JsonObject? = null
         lastRun?.let { lastRun ->
             if (lastRun.lastAPSRun > dateUtil.now() - 300 * 1000L) {
                 // do not send if result is older than 1 min
-                apsResult = lastRun.request?.json()?.also {
-                    it.put("timestamp", dateUtil.toISOString(lastRun.lastAPSRun))
-                    it.put("isfMgdlForCarbs", profile.getIsfMgdlForCarbs(dateUtil.now(), "LoopPlugin", config, processedDeviceStatusData))
+                apsResult = lastRun.request?.json()?.with {
+                    put("timestamp", dateUtil.toISOString(lastRun.lastAPSRun))
+                    put("isfMgdlForCarbs", profile.getIsfMgdlForCarbs(dateUtil.now(), "LoopPlugin", config, processedDeviceStatusData))
                 }
                 iob = lastRun.request?.iob?.json(dateUtil)?.also {
                     it.put("time", dateUtil.toISOString(lastRun.lastAPSRun))
                 }
-                val requested = JSONObject()
                 // Snapshot the mutable field once: the APS loop (invoke()) can null/reassign
                 // lastRun.tbrSetByPump concurrently, so re-dereferencing it with !! below raced and
                 // threw NPE. A single read is also a consistent snapshot (it was read 3x before).
                 val tbrSetByPump = lastRun.tbrSetByPump
                 if (tbrSetByPump?.enacted == true) { // enacted
-                    enacted = lastRun.request?.json()?.also {
-                        it.put("rate", tbrSetByPump.json(profile.getBasal())["rate"])
-                        it.put("duration", tbrSetByPump.json(profile.getBasal())["duration"])
-                        it.put("received", true)
+                    val pumpJson = tbrSetByPump.json(profile.getBasal())
+                    enacted = lastRun.request?.let { request ->
+                        request.json()?.with {
+                            // pumpJson is still an org.json document. get() throws on a missing entry
+                            // exactly as before, and passing the Number through unchanged keeps whatever
+                            // numeric type the pump result carried.
+                            put("rate", pumpJson.get("rate") as Number)
+                            put("duration", pumpJson.get("duration") as Number)
+                            put("received", true)
+                            putJsonObject("requested") {
+                                put("duration", request.duration)
+                                put("rate", request.rate)
+                                put("temp", "absolute")
+                                put("smb", request.smb)
+                            }
+                            put("smb", tbrSetByPump.bolusDelivered)
+                        }
                     }
-                    requested.put("duration", lastRun.request?.duration)
-                    requested.put("rate", lastRun.request?.rate)
-                    requested.put("temp", "absolute")
-                    requested.put("smb", lastRun.request?.smb)
-                    enacted?.put("requested", requested)
-                    enacted?.put("smb", tbrSetByPump.bolusDelivered)
                 }
             }
         }

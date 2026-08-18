@@ -26,6 +26,7 @@ import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.EventCalibrationChanged
 import app.aaps.core.interfaces.utils.DateUtil
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.ui.compose.icons.IcCalibration
 import app.aaps.plugins.calibration.compose.CalibrationComposeContent
 import kotlinx.coroutines.CoroutineScope
@@ -41,7 +42,7 @@ import kotlin.math.abs
 @Singleton
 class LinearCalibrationPlugin @Inject constructor(
     aapsLogger: AAPSLogger,
-    rh: ResourceHelper,
+    override val rh: ResourceHelper,
     private val dateUtil: DateUtil,
     private val persistenceLayer: PersistenceLayer,
     private val notificationManager: NotificationManager,
@@ -51,9 +52,9 @@ class LinearCalibrationPlugin @Inject constructor(
     PluginDescription()
         .mainType(PluginType.CALIBRATION)
         .icon(IcCalibration)
-        .pluginName(R.string.linear_calibration_name)
-        .shortName(R.string.calibration_shortname)
-        .description(R.string.description_linear_calibration)
+        .pluginName(TextRef.AndroidRes(R.string.linear_calibration_name))
+        .shortName(TextRef.AndroidRes(R.string.calibration_shortname))
+        .description(TextRef.AndroidRes(R.string.description_linear_calibration))
         .composeContent { CalibrationComposeContent() },
     aapsLogger, rh
 ), Calibration {
@@ -212,7 +213,7 @@ class LinearCalibrationPlugin @Inject constructor(
             id = NotificationId.SENSOR_CHANGE_DETECTED,
             text = rh.gs(R.string.sensor_change_detected_text, dateUtil.timeString(detectedAt)),
             actions = listOf(
-                NotificationAction(R.string.sensor_change_detected_action) {
+                NotificationAction(TextRef.AndroidRes(R.string.sensor_change_detected_action)) {
                     runBlocking { insertSensorChange(detectedAt) }
                 }
             )
